@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QCheckBox,
     QSlider,
+    QComboBox,
     QGroupBox,
     QFileDialog,
     QMessageBox,
@@ -61,6 +62,12 @@ class MainWindow(QMainWindow):
             QPushButton#primaryBtn:hover {
                 background-color: #607df9;
             }
+            QComboBox {
+                background-color: #242430;
+                border: 1px solid #3f3f54;
+                border-radius: 5px;
+                padding: 4px 8px;
+            }
         """)
 
         self.worker = TrackingWorker(camera_index=0)
@@ -100,20 +107,49 @@ class MainWindow(QMainWindow):
         self.smooth_checkbox.setChecked(True)
         self.smooth_checkbox.toggled.connect(self.on_toggle_smooth)
 
+        self.adaptive_checkbox = QCheckBox("Kalibrasi Adaptif Otomatis")
+        self.adaptive_checkbox.setChecked(False)
+        self.adaptive_checkbox.toggled.connect(self.on_toggle_adaptive)
+
         self.mouth_label = QLabel("Sensitivitas Mulut: 1.6")
         self.mouth_slider = QSlider(Qt.Horizontal)
-        self.mouth_slider.setRange(8, 30)  # 0.8 sampai 3.0
+        self.mouth_slider.setRange(8, 30)
         self.mouth_slider.setValue(16)
         self.mouth_slider.valueChanged.connect(self.on_mouth_gain_changed)
 
         ctrl_layout.addWidget(self.calibrate_btn)
         ctrl_layout.addWidget(self.smooth_checkbox)
+        ctrl_layout.addWidget(self.adaptive_checkbox)
         ctrl_layout.addSpacing(6)
         ctrl_layout.addWidget(self.mouth_label)
         ctrl_layout.addWidget(self.mouth_slider)
 
+        # --- GRUP OPTIMASI PERFORMA (S-14) ---
+        opt_group = QGroupBox("Optimasi Performa")
+        opt_layout = QVBoxLayout(opt_group)
+
+        opt_layout.addWidget(QLabel("Target FPS:"))
+        self.fps_combo = QComboBox()
+        self.fps_combo.addItems(["15 FPS", "24 FPS", "30 FPS", "60 FPS"])
+        self.fps_combo.setCurrentText("30 FPS")
+        self.fps_combo.currentTextChanged.connect(self.on_fps_changed)
+        opt_layout.addWidget(self.fps_combo)
+
+        opt_layout.addWidget(QLabel("Frame Skip (Inferensi):"))
+        self.skip_combo = QComboBox()
+        self.skip_combo.addItems(["Tiap 1 frame (Normal)", "Tiap 2 frame (Hemat)", "Tiap 3 frame (Ultra Hemat)"])
+        self.skip_combo.currentIndexChanged.connect(self.on_skip_changed)
+        opt_layout.addWidget(self.skip_combo)
+
+        opt_layout.addWidget(QLabel("Resolusi Inferensi:"))
+        self.res_combo = QComboBox()
+        self.res_combo.addItems(["100% (640x480)", "75% (480x360)", "50% (320x240)"])
+        self.res_combo.currentIndexChanged.connect(self.on_res_changed)
+        opt_layout.addWidget(self.res_combo)
+
         left_panel.addWidget(model_group)
         left_panel.addWidget(ctrl_group)
+        left_panel.addWidget(opt_group)
         left_panel.addStretch()
 
         left_container = QWidget()
@@ -141,8 +177,11 @@ class MainWindow(QMainWindow):
         self.cam_view.setStyleSheet("background-color: #111116; border-radius: 6px;")
         self.status_badge = QLabel("Status: Menunggu...")
         self.status_badge.setStyleSheet("color: #f0ad4e; font-weight: bold;")
+        self.light_badge = QLabel("Pencahayaan: -")
+        self.light_badge.setStyleSheet("color: #9aa0b8;")
         cam_layout.addWidget(self.cam_view)
         cam_layout.addWidget(self.status_badge)
+        cam_layout.addWidget(self.light_badge)
 
         perf_group = QGroupBox("Performa & Parameter")
         perf_layout = QVBoxLayout(perf_group)
@@ -184,6 +223,17 @@ class MainWindow(QMainWindow):
             self.status_badge.setText("Status: Wajah TIDAK ADA (Fallback)")
             self.status_badge.setStyleSheet("color: #fbbf24; font-weight: bold;")
 
+        b = stats["brightness"]
+        if b < 60:
+            self.light_badge.setText(f"Pencahayaan: GELAP ({b:.0f}/255)")
+            self.light_badge.setStyleSheet("color: #f87171; font-weight: bold;")
+        elif b > 210:
+            self.light_badge.setText(f"Pencahayaan: TERLALU TERANG ({b:.0f}/255)")
+            self.light_badge.setStyleSheet("color: #fbbf24; font-weight: bold;")
+        else:
+            self.light_badge.setText(f"Pencahayaan: BAIK ({b:.0f}/255)")
+            self.light_badge.setStyleSheet("color: #9aa0b8;")
+
         self.lbl_perf.setText(
             f"FPS: {stats['fps']:.1f}\n"
             f"Latensi: {stats['latency_ms']:.1f} ms\n"
@@ -198,10 +248,23 @@ class MainWindow(QMainWindow):
     def on_toggle_smooth(self, checked: bool):
         self.worker.smooth_enabled = checked
 
+    def on_toggle_adaptive(self, checked: bool):
+        self.worker.adaptive_enabled = checked
+
     def on_mouth_gain_changed(self, value: int):
         gain = value / 10.0
         self.worker.mouth_gain = gain
         self.mouth_label.setText(f"Sensitivitas Mulut: {gain:.1f}")
+
+    def on_fps_changed(self, text: str):
+        self.worker.target_fps = int(text.split()[0])
+
+    def on_skip_changed(self, index: int):
+        self.worker.process_every_n = index + 1
+
+    def on_res_changed(self, index: int):
+        scales = [1.0, 0.75, 0.5]
+        self.worker.inference_scale = scales[index]
 
     def on_import_model(self):
         path, _ = QFileDialog.getOpenFileName(

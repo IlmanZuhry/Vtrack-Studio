@@ -1,3 +1,4 @@
+import time
 from PySide6.QtCore import QThread, Signal
 import cv2
 import numpy as np
@@ -19,8 +20,14 @@ class TrackingWorker(QThread):
         self.camera_index = camera_index
         self._running = False
         self.smooth_enabled = True
+        self.adaptive_enabled = False
         self.mouth_gain = 1.6
         self._calibrate_requested = False
+
+        # Parameter Optimasi Performa (S-14)
+        self.process_every_n = 1
+        self.inference_scale = 1.0
+        self.target_fps = 30
 
     def request_calibration(self):
         self._calibrate_requested = True
@@ -37,6 +44,11 @@ class TrackingWorker(QThread):
         processor = ParameterProcessor()
 
         self._running = True
+        frame_count = 0
+        last_results = None
+        last_raw_params = None
+        last_face_detected = False
+
         try:
             while self._running:
                 t0 = metrics.start_frame()
@@ -46,22 +58,43 @@ class TrackingWorker(QThread):
                     break
 
                 frame = cv2.flip(frame, 1)
-                results = tracker.process(frame)
-                face_detected = bool(results.face_landmarks)
+                frame_count += 1
 
-                if face_detected:
-                    tracker.draw_landmarks(frame, results)
-                    raw_params = tracker.extract_parameters(results, mouth_gain=self.mouth_gain)
-                else:
-                    raw_params = None
+                # Hitung rata-rata kecerahan gambar (0-255) secara ringan (sampling cepat)
+                gray_small = cv2.cvtColor(frame[::8, ::8], cv2.COLOR_BGR2GRAY)
+                brightness = float(np.mean(gray_small))
+
+                should_infer = (frame_count % max(1, self.process_every_n)) == 0
+                if should_infer:
+                    if self.inference_scale < 0.99:
+                        small_w = max(160, int(frame.shape[1] * self.inference_scale))
+                        small_h = max(120, int(frame.shape[0] * self.inference_scale))
+                        infer_frame = cv2.resize(frame, (small_w, small_h), interpolation=cv2.INTER_LINEAR)
+                    else:
+                        infer_frame = frame
+
+                    last_results = tracker.process(infer_frame)
+                    last_face_detected = bool(last_results.face_landmarks)
+
+                    if last_face_detected:
+                        last_raw_params = tracker.extract_parameters(last_results, mouth_gain=self.mouth_gain)
+                    else:
+                        last_raw_params = None
+
+                if last_face_detected and last_results is not None:
+                    tracker.draw_landmarks(frame, last_results)
 
                 if self._calibrate_requested:
                     processor.calibrate_neutral()
                     self._calibrate_requested = False
 
-                params = processor.process(raw_params, smooth_enabled=self.smooth_enabled)
+                params = processor.process(
+                    last_raw_params,
+                    smooth_enabled=self.smooth_enabled,
+                    adaptive_enabled=self.adaptive_enabled,
+                )
 
-                show_avatar = face_detected or any(abs(params[k]) > 0.01 for k in ("yaw", "pitch", "roll"))
+                show_avatar = last_face_detected or any(abs(params[k]) > 0.01 for k in ("yaw", "pitch", "roll"))
                 avatar_frame = avatar.render(params if show_avatar else None)
 
                 metrics.end_frame(t0)
@@ -70,6 +103,7 @@ class TrackingWorker(QThread):
                     "fps": metrics.fps,
                     "latency_ms": metrics.latency_ms,
                     "cpu_percent": metrics.cpu_percent,
+                    "brightness": brightness,
                     "eye_l": params["eye_open_left"],
                     "eye_r": params["eye_open_right"],
                     "mouth": params["mouth_open"],
@@ -78,10 +112,16 @@ class TrackingWorker(QThread):
                     "roll": params["roll"],
                 }
 
-                # Konversi BGR (OpenCV) ke RGB (Qt)
                 cam_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 avatar_rgb = cv2.cvtColor(avatar_frame, cv2.COLOR_BGR2RGB)
-                self.frame_ready.emit(cam_rgb, avatar_rgb, stats, face_detected)
+                self.frame_ready.emit(cam_rgb, avatar_rgb, stats, last_face_detected)
+
+                if self.target_fps > 0:
+                    frame_budget = 1.0 / self.target_fps
+                    elapsed = time.perf_counter() - t0
+                    remaining = frame_budget - elapsed
+                    if remaining > 0:
+                        time.sleep(remaining)
         finally:
             cam.release()
             tracker.close()

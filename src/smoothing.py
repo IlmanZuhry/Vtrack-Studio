@@ -30,13 +30,11 @@ class OneEuroFilter:
         dt = max(t - self._t_prev, 1e-6)
         self._t_prev = t
 
-        # Estimasi kecepatan perubahan (derivative)
         a_d = self._alpha(self.d_cutoff, dt)
         dx = (x - self._x_prev) / dt
         dx_hat = a_d * dx + (1.0 - a_d) * self._dx_prev
         self._dx_prev = dx_hat
 
-        # Hitung cutoff adaptif berdasarkan kecepatan
         cutoff = self.min_cutoff + self.beta * abs(dx_hat)
         a = self._alpha(cutoff, dt)
         x_hat = a * x + (1.0 - a) * self._x_prev
@@ -50,10 +48,9 @@ class OneEuroFilter:
 
 
 class ParameterProcessor:
-    """Mengelola kalibrasi netral (S-07), smoothing (S-12), dan fallback halus (S-13)."""
+    """Mengelola kalibrasi netral (S-07), kalibrasi adaptif (S-15), smoothing (S-12), dan fallback (S-13)."""
 
     def __init__(self):
-        # Filter khusus tiap parameter (mata/mulut lebih responsif, kepala lebih halus)
         self.filters = {
             "eye_open_left": OneEuroFilter(min_cutoff=2.0, beta=0.08),
             "eye_open_right": OneEuroFilter(min_cutoff=2.0, beta=0.08),
@@ -62,9 +59,7 @@ class ParameterProcessor:
             "pitch": OneEuroFilter(min_cutoff=1.0, beta=0.04),
             "roll": OneEuroFilter(min_cutoff=1.0, beta=0.04),
         }
-        # Offset kalibrasi netral untuk rotasi kepala
         self.neutral_offset = {"yaw": 0.0, "pitch": 0.0, "roll": 0.0}
-        # Nilai terakhir untuk fallback halus saat wajah hilang
         self.last_output = {
             "eye_open_left": 1.0,
             "eye_open_right": 1.0,
@@ -74,6 +69,8 @@ class ParameterProcessor:
             "roll": 0.0,
         }
         self._raw_last = None
+        self._prev_pose = None
+        self._prev_pose_time = None
 
     def calibrate_neutral(self):
         """Simpan posisi kepala saat ini sebagai titik nol (0 derajat)."""
@@ -87,7 +84,27 @@ class ParameterProcessor:
     def reset_calibration(self):
         self.neutral_offset = {"yaw": 0.0, "pitch": 0.0, "roll": 0.0}
 
-    def process(self, raw_params: dict | None, smooth_enabled: bool = True) -> dict:
+    def _update_adaptive_baseline(self, raw_params: dict, now: float):
+        """Menyesuaikan offset netral perlahan hanya saat kepala diam/tenang."""
+        pose = (raw_params["yaw"], raw_params["pitch"], raw_params["roll"])
+        if self._prev_pose is not None and self._prev_pose_time is not None:
+            dt = max(now - self._prev_pose_time, 1e-6)
+            speed = (
+                abs(pose[0] - self._prev_pose[0])
+                + abs(pose[1] - self._prev_pose[1])
+                + abs(pose[2] - self._prev_pose[2])
+            ) / dt
+
+            # Hanya adaptasi jika gerakan sangat pelan (< 8 derajat/detik)
+            if speed < 8.0:
+                adapt_rate = 0.008  # Penyesuaian sangat halus agar tidak terasa "menarik"
+                for k in ("yaw", "pitch", "roll"):
+                    self.neutral_offset[k] += (raw_params[k] - self.neutral_offset[k]) * adapt_rate
+
+        self._prev_pose = pose
+        self._prev_pose_time = now
+
+    def process(self, raw_params: dict | None, smooth_enabled: bool = True, adaptive_enabled: bool = False) -> dict:
         now = time.perf_counter()
 
         # S-13 Fallback: jika wajah hilang, kembali ke posisi netral secara halus
@@ -100,22 +117,24 @@ class ParameterProcessor:
                 "pitch": 0.0,
                 "roll": 0.0,
             }
-            alpha = 0.08  # Semakin kecil, semakin pelan kembalinya ke netral
+            alpha = 0.08
             for k in self.last_output:
                 val = self.last_output[k] + (neutral_target[k] - self.last_output[k]) * alpha
                 self.last_output[k] = val
                 self.filters[k].reset()
+            self._prev_pose = None
             return self.last_output.copy()
 
         self._raw_last = raw_params.copy()
 
-        # Terapkan offset kalibrasi netral pada rotasi kepala (S-07)
+        if adaptive_enabled:
+            self._update_adaptive_baseline(raw_params, now)
+
         calibrated = raw_params.copy()
         calibrated["yaw"] -= self.neutral_offset["yaw"]
         calibrated["pitch"] -= self.neutral_offset["pitch"]
         calibrated["roll"] -= self.neutral_offset["roll"]
 
-        # Terapkan One Euro Filter jika smoothing aktif (S-12)
         output = {}
         for k, val in calibrated.items():
             if smooth_enabled:
