@@ -125,3 +125,4 @@ class TrackingWorker(QThread):
         finally:
             cam.release()
             tracker.close()
+    
