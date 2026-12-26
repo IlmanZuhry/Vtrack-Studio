@@ -1,3 +1,4 @@
+import os
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
@@ -14,9 +15,11 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QMessageBox,
     QSizePolicy,
+    QStackedWidget,
 )
 
 from worker import TrackingWorker
+from live2d_widget import Live2DWidget
 
 
 class MainWindow(QMainWindow):
@@ -70,6 +73,7 @@ class MainWindow(QMainWindow):
             }
         """)
 
+        self.use_live2d = False
         self.worker = TrackingWorker(camera_index=0)
         self.worker.frame_ready.connect(self.update_frames)
         self.worker.error_occurred.connect(self.show_error)
@@ -92,6 +96,7 @@ class MainWindow(QMainWindow):
         model_layout = QVBoxLayout(model_group)
         self.model_label = QLabel("Aktif: PoC Avatar 2D")
         self.model_label.setStyleSheet("color: #b4b9d1;")
+        self.model_label.setWordWrap(True)
         self.import_btn = QPushButton("Import Model (Live2D / PNG)")
         self.import_btn.setObjectName("primaryBtn")
         self.import_btn.clicked.connect(self.on_import_model)
@@ -156,7 +161,9 @@ class MainWindow(QMainWindow):
         left_container.setFixedWidth(250)
         left_container.setLayout(left_panel)
 
-        # --- PANEL TENGAH: VIEWPORT AVATAR ---
+        # --- PANEL TENGAH: VIEWPORT (STACKED: PoC 2D / LIVE2D) ---
+        self.viewport_stack = QStackedWidget()
+
         self.avatar_view = QLabel("Memuat avatar...")
         self.avatar_view.setAlignment(Qt.AlignCenter)
         self.avatar_view.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
@@ -164,6 +171,11 @@ class MainWindow(QMainWindow):
         self.avatar_view.setStyleSheet(
             "background-color: #1c1c24; border: 1px solid #2e2e3d; border-radius: 10px;"
         )
+
+        self.live2d_view = Live2DWidget()
+
+        self.viewport_stack.addWidget(self.avatar_view)   # index 0: PoC 2D
+        self.viewport_stack.addWidget(self.live2d_view)   # index 1: Live2D OpenGL
 
         # --- PANEL KANAN: WEBCAM & METRIK ---
         right_panel = QVBoxLayout()
@@ -201,7 +213,7 @@ class MainWindow(QMainWindow):
         right_container.setLayout(right_panel)
 
         main_layout.addWidget(left_container)
-        main_layout.addWidget(self.avatar_view, stretch=1)
+        main_layout.addWidget(self.viewport_stack, stretch=1)
         main_layout.addWidget(right_container)
 
     def _to_pixmap(self, rgb_frame, target_w: int, target_h: int) -> QPixmap:
@@ -214,7 +226,13 @@ class MainWindow(QMainWindow):
 
     def update_frames(self, cam_rgb, avatar_rgb, stats: dict, face_detected: bool):
         self.cam_view.setPixmap(self._to_pixmap(cam_rgb, self.cam_view.width(), self.cam_view.height()))
-        self.avatar_view.setPixmap(self._to_pixmap(avatar_rgb, self.avatar_view.width(), self.avatar_view.height()))
+
+        if self.use_live2d:
+            self.live2d_view.set_tracking_params(stats)
+        else:
+            self.avatar_view.setPixmap(
+                self._to_pixmap(avatar_rgb, self.avatar_view.width(), self.avatar_view.height())
+            )
 
         if face_detected:
             self.status_badge.setText("Status: Wajah TERDETEKSI")
@@ -269,16 +287,28 @@ class MainWindow(QMainWindow):
     def on_import_model(self):
         path, _ = QFileDialog.getOpenFileName(
             self,
-            "Pilih Model Avatar",
-            "assets",
-            "Avatar Model (*.model3.json *.png);;All Files (*)",
+            "Pilih Model Live2D",
+            "assets/models",
+            "Live2D Model (*.model3.json);;All Files (*)",
         )
-        if path:
-            self.model_label.setText(f"Terpilih: {path.split('/')[-1]}")
+        if not path:
+            return
+
+        if path.endswith(".model3.json"):
+            try:
+                self.use_live2d = True
+                self.viewport_stack.setCurrentIndex(1)
+                self.live2d_view.load_model(path)
+                self.model_label.setText(f"Aktif: {os.path.basename(path)}")
+            except Exception as e:
+                self.use_live2d = False
+                self.viewport_stack.setCurrentIndex(0)
+                QMessageBox.critical(self, "Gagal Memuat Model", f"Error saat memuat Live2D:\n{e}")
+        else:
             QMessageBox.information(
                 self,
-                "Model Terpilih",
-                "File model sudah dipilih.\nAdapter renderer Live2D/PNG akan dihubungkan pada tahap berikutnya.",
+                "Format Belum Didukung",
+                "Saat ini pilih file berakhiran .model3.json di dalam folder runtime/.",
             )
 
     def show_error(self, msg: str):
@@ -286,4 +316,5 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         self.worker.stop()
+        self.live2d_view.cleanup()
         event.accept()
